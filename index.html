@@ -1,0 +1,10 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; media-src blob:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"><title>Private audio checkpoint recorder</title>
+<h1>Private audio checkpoint recorder</h1>
+<p>Only record content you have permission to record. In Chrome choose <b>Chrome Tab</b> and enable <b>Share tab audio</b>. This app does not select a source or record your microphone. Audio stays in this browser profile until you download it.</p>
+<p><a href="./source.html" target="_blank" rel="noopener">Open synthetic audio test tab</a></p>
+<button id="start" disabled>Choose a tab to share</button>
+<button id="stop" disabled>Stop recording</button>
+<button id="status">Check saved checkpoints</button>
+<button id="persist">Request persistent storage</button><p id="message" role="status">Checking browser storage…</p><p>Elapsed: <output id="elapsed">0:00</output> · Saved chunks: <output id="saved">0</output></p><pre id="history"></pre><div id="exports"></div>
+<script src="./zip.js" defer></script>
+<script src="./app.js" defer></script></html>
