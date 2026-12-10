@@ -2,6 +2,59 @@
 const $ = id => document.getElementById(id);
 let db, run, display, rec, timer, pulse, sequence, ended, saves, finalChunk, clock, startedAt;
 const mime = 'audio/webm;codecs=opus';
+let captureMime=mime, diagnostic=false, meterCtx, meterTimer, rawTrack, selectedSurface;
+let monitorLast=0, monitorPeak=-120, monitorDB=-120;
+const diagnosticPanel=document.createElement('section');
+diagnosticPanel.innerHTML='<h2>Audio diagnostics</h2><p><label><input type="checkbox" id="avtest"> 30-second synthetic test (also records the selected test tab video)</label></p><button id="begin-test" disabled>Start 30-second sample</button><p><label>Audio level <meter id="audio-meter" min="0" max="60" value="0"></meter></label> <output id="audio-level">Not monitoring</output></p><pre id="audio-track"></pre>';
+$('exports').before(diagnosticPanel);
+function describe() {
+  const settings=rawTrack?.getSettings()||{};
+  $('audio-track').textContent=[
+    'Surface: '+(selectedSurface||'none'),
+    'Audio source: '+(rawTrack?.label||'not shared'),
+    'Track: '+(rawTrack?rawTrack.readyState+', '+(rawTrack.enabled?'enabled':'disabled')+', '+(rawTrack.muted?'muted':'unmuted'):'none'),
+    'Input: '+(settings.sampleRate||'?')+' Hz, '+(settings.channelCount||'?')+' ch',
+    'Monitor: '+(meterCtx?.state||'not running'),
+    'Recorder: '+captureMime
+  ].join('\n');
+}
+function startMeter(audio) {
+  if(!meterCtx) { $('audio-level').value='Web Audio monitoring unavailable'; return; }
+  try {
+    const input=meterCtx.createMediaStreamSource(new MediaStream([audio]));
+    const analyser=meterCtx.createAnalyser();
+    const sink=meterCtx.createGain();
+    analyser.fftSize=2048;
+    sink.gain.value=0;
+    input.connect(analyser);
+    analyser.connect(sink);
+    sink.connect(meterCtx.destination); // keep analyser live; never play or reroute the signal
+    const wave=new Float32Array(analyser.fftSize);
+    monitorLast=performance.now(); monitorPeak=-120;
+    meterTimer=setInterval(()=>{
+      analyser.getFloatTimeDomainData(wave);
+      let energy=0; for(const v of wave) energy+=v*v;
+      monitorDB=Math.max(-120,20*Math.log10(Math.sqrt(energy/wave.length)));
+      monitorPeak=Math.max(monitorPeak,monitorDB);
+      if(monitorDB>-55) monitorLast=performance.now();
+      const quiet=performance.now()-monitorLast>5000;
+      $('audio-meter').value=Math.max(0,monitorDB+60);
+      $('audio-level').value=meterCtx.state!=='running'?'Meter suspended':
+        monitorDB.toFixed(0)+' dBFS · peak '+monitorPeak.toFixed(0)+' dBFS'+(quiet?' · no signal for 5+ seconds':'');
+      describe();
+    },125);
+    describe();
+  } catch(e) { $('audio-level').value='Meter error: '+e.message; }
+}
+function endMeter() {
+  clearInterval(meterTimer); meterTimer=undefined;
+  if(meterCtx && meterCtx.state!=='closed') void meterCtx.close().catch(()=>{});
+  meterCtx=undefined;
+  $('audio-meter').value=0;
+  $('audio-level').value='Last level: '+monitorDB.toFixed(0)+' dBFS · peak '+monitorPeak.toFixed(0)+' dBFS';
+  describe();
+}
+
 const say = value => $('message').textContent=value;
 function openDB() {
   return new Promise((resolve,reject)=>{
@@ -25,7 +78,7 @@ function txRun(mode,fn) {
 }
 const post = (path, blob) => txRun('readwrite',(runs,chunks,output,tx)=>{
   if(path==='/start') {
-    const result={id:crypto.randomUUID(),state:'recording',heartbeat:Date.now(),checkpoints:0};
+    const result={id:crypto.randomUUID(),state:'recording',heartbeat:Date.now(),checkpoints:0,mediaType:captureMime};
     runs.add(result); output.result=result; return;
   }
   const [, , id, action]=path.split('/');
@@ -60,7 +113,7 @@ function saveFile(blob,filename) {
   document.body.append(a); a.click(); a.remove();
   setTimeout(()=>URL.revokeObjectURL(url),60000);
 }
-async function batch(id,count) {
+async function batch(id,count,mediaType) {
   const files=[], items=[];
   if(count>240) throw Error('This run exceeds the 240-chunk ZIP limit. Use individual downloads.');
   for(let seq=1;seq<=count;seq++) {
@@ -72,7 +125,7 @@ async function batch(id,count) {
     items.push({sequence:seq,name,startMs:item.startMs??null,endMs:item.endMs??null,bytes:item.blob.size});
     files.push({name,data:item.blob});
   }
-  files.push({name:'manifest.json',data:new Blob([JSON.stringify({runId:id,count,mediaType:mime,chunks:items},null,2)])});
+  files.push({name:'manifest.json',data:new Blob([JSON.stringify({runId:id,count,mediaType:mediaType||mime,chunks:items},null,2)])});
   saveFile(await makeStoredZip(files), 'checkpoints-'+id+'.zip');
 }
 function tick() {
@@ -92,7 +145,7 @@ async function history() {
     if(result.checkpoints) {
       const b=document.createElement('button');
       b.textContent='Export ZIP '+result.id.slice(0,8)+' ('+result.checkpoints+' chunks)';
-      b.onclick=()=>batch(result.id,result.checkpoints).catch(e=>say(e.message));
+      b.onclick=()=>batch(result.id,result.checkpoints,result.mediaType).catch(e=>say(e.message));
       $('exports').append(b);
     }
     for(let seq=1;seq<=result.checkpoints;seq++) {
@@ -116,9 +169,10 @@ async function finish(reason) {
   if(ended) return;
   ended=true;
   clearTimeout(timer); clearInterval(pulse); clearInterval(clock);
-  $('stop').disabled=true;
+  $('stop').disabled=true; $('begin-test').disabled=true; $('avtest').disabled=false;
   if(rec?.state==='recording') rec.stop();
   display?.getTracks().forEach(track=>track.stop());
+  endMeter();
   if(run) {
     try {
       await finalChunk;
@@ -129,11 +183,11 @@ async function finish(reason) {
       await history();
       $('start').disabled=false;
     } catch(e) {say(reason+' Save not confirmed: '+e.message+'. Check the saved checkpoints.');}
-  } else say(reason);
+  } else {say(reason); $('start').disabled=false;}
 }
-function startChunk(audio) {
+function startChunk(stream) {
   const chunk=++sequence;
-  const current=new MediaRecorder(audio,{mimeType:mime,audioBitsPerSecond:24000});
+  const current=new MediaRecorder(stream,diagnostic?{mimeType:captureMime,videoBitsPerSecond:350000}:{mimeType:captureMime,audioBitsPerSecond:24000});
   rec=current;
   const parts=[];
   const startMs=Math.round(performance.now()-startedAt);
@@ -143,7 +197,7 @@ function startChunk(audio) {
   current.onerror=e=>{void finish('Recording error: '+e.error.message);};
   current.onstop=()=>{
     if(!parts.length) {finishChunk(); return;}
-    const blob={data:new Blob(parts,{type:mime}),startMs,endMs:Math.round(performance.now()-startedAt)};
+    const blob={data:new Blob(parts,{type:captureMime}),startMs,endMs:Math.round(performance.now()-startedAt)};
     saves=saves.then(()=>post('/run/'+run+'/'+String(chunk).padStart(4,'0'),blob)).then(r=>{
       $('saved').value=String(r.checkpoints);
       if(!ended) say('Recording. Last saved checkpoint: '+r.checkpoints+'.');
@@ -151,34 +205,54 @@ function startChunk(audio) {
     finishChunk();
     saves.catch(e=>{void finish('Recording stopped because a checkpoint could not be saved. '+e.message);});
   };
-  current.start();
+  try { if(diagnostic) current.start(1000); else current.start(); } catch(e) { finishChunk(); throw e; }
   timer=setTimeout(()=>{
     if(ended) return;
+    if(diagnostic) { void finish('30-second synthetic sample finished.'); return; }
     current.stop();
-    try {startChunk(audio);} catch(e) {void finish(e.message);}
+    try {startChunk(stream);} catch(e) {void finish(e.message);}
   },30000);
+}
+async function beginRecording(stream) {
+  const result=await post('/start');
+  run=result.id; sequence=0; startedAt=performance.now(); $('saved').value='0'; tick(); clock=setInterval(tick,1000);
+  saves=Promise.resolve(); finalChunk=undefined;
+  if(rawTrack?.readyState!=='live'||display.getVideoTracks()[0]?.readyState!=='live') throw Error('Sharing already ended.');
+  say(diagnostic?'Recording the 30-second synthetic sample.':'Recording tab audio.');
+  pulse=setInterval(()=>post('/run/'+run+'/heartbeat').catch(e=>{void finish('Storage error: '+e.message);}),5000);
+  startChunk(stream);
 }
 $('start').onclick=async ()=>{
   $('start').disabled=true;
+  $('avtest').disabled=true;
+  run=undefined;rec=undefined;ended=false;finalChunk=undefined;rawTrack=undefined;selectedSurface=undefined;
+  diagnostic=$('avtest').checked;
+  captureMime=diagnostic?['video/webm;codecs=vp9,opus','video/webm;codecs=vp8,opus','video/webm'].find(t=>MediaRecorder.isTypeSupported(t)):mime;
   try {
-    display=await navigator.mediaDevices.getDisplayMedia({video:true,audio:true,systemAudio:'exclude',surfaceSwitching:'exclude'});
-    const video=display.getVideoTracks()[0], audio=display.getAudioTracks()[0];
-    if(!audio || video?.getSettings().displaySurface!=='browser')
-      throw Error('No Chrome tab audio was shared. Choose a tab and enable Share tab audio.');
-    const result=await post('/start');
-    run=result.id; sequence=0; startedAt=performance.now(); $('saved').value='0'; tick(); clock=setInterval(tick,1000); saves=Promise.resolve(); ended=false;
-    if(audio.readyState!=='live'||video.readyState!=='live') throw Error('Sharing already ended.');
+    if(!captureMime) throw Error('Required MediaRecorder format unsupported.');
+    if(globalThis.AudioContext){
+      try {meterCtx=new AudioContext();void meterCtx.resume().catch(()=>{});} catch {}
+    }
+    // Standard Chrome picker, matching the minimal Stayput capture constraints.
+    display=await navigator.mediaDevices.getDisplayMedia({video:{frameRate:{ideal:30}},audio:true});
+    const video=display.getVideoTracks()[0];
+    rawTrack=display.getAudioTracks()[0];
+    selectedSurface=video?.getSettings().displaySurface;
+    describe();
+    if(!rawTrack || selectedSurface!=='browser') throw Error('No Chrome tab audio was shared. Choose a tab and enable Share tab audio.');
     display.getTracks().forEach(t=>t.addEventListener('ended',()=>{void finish('Chrome sharing ended.');},{once:true}));
     $('stop').disabled=false;
-    say('Tab audio live. Start synthetic playback now.');
-    pulse=setInterval(()=>post('/run/'+run+'/heartbeat').catch(e=>{void finish('Connection lost: '+e.message);}),5000);
-    startChunk(new MediaStream([audio]));
-  }catch(e) {
-    clearInterval(pulse); display?.getTracks().forEach(t=>t.stop());
-    if(run&&!ended) await finish(e.message);
-    else say(e.message);
-    if(!run) $('start').disabled=false;
-  }
+    startMeter(rawTrack);
+    if(diagnostic){
+      say('Tab shared. Play the synthetic source, then start the 30-second sample.');
+      $('begin-test').disabled=false;
+      $('begin-test').onclick=async()=>{
+        $('begin-test').disabled=true;
+        try {await beginRecording(new MediaStream([video,rawTrack]));}
+        catch(e) {void finish(e.message);}
+      };
+    }else await beginRecording(new MediaStream([rawTrack]));
+  }catch(e) {await finish(e.message);}
 };
 $('stop').onclick=()=>{void finish('Stopped by user.');};
 (async()=>{
