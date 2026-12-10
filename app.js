@@ -2,7 +2,7 @@
 const $ = id => document.getElementById(id);
 let db, run, display, rec, timer, pulse, sequence, ended, saves, finalChunk, clock, startedAt;
 const mime = 'audio/webm;codecs=opus';
-let captureMime=mime, diagnostic=false, meterCtx, meterTimer, rawTrack, selectedSurface;
+let captureMime=mime, diagnostic=false, meterCtx, meterTimer, rawTrack, selectedSurface, pickedSynthetic;
 let monitorLast=0, monitorPeak=-120, monitorDB=-120;
 const diagnosticPanel=document.createElement('section');
 diagnosticPanel.innerHTML='<h2>Audio diagnostics</h2><p><label><input type="checkbox" id="avtest"> 30-second synthetic test (also records the selected test tab video)</label></p><button id="begin-test" disabled>Start 30-second sample</button><p><label>Audio level <meter id="audio-meter" min="0" max="60" value="0"></meter></label> <output id="audio-level">Not monitoring</output></p><pre id="audio-track"></pre>';
@@ -11,6 +11,7 @@ function describe() {
   const settings=rawTrack?.getSettings()||{};
   $('audio-track').textContent=[
     'Surface: '+(selectedSurface||'none'),
+    'Synthetic source identity: '+(pickedSynthetic?'verified':'not verified'),
     'Audio source: '+(rawTrack?.label||'not shared'),
     'Track: '+(rawTrack?rawTrack.readyState+', '+(rawTrack.enabled?'enabled':'disabled')+', '+(rawTrack.muted?'muted':'unmuted'):'none'),
     'Input: '+(settings.sampleRate||'?')+' Hz, '+(settings.channelCount||'?')+' ch',
@@ -238,6 +239,14 @@ $('start').onclick=async ()=>{
     const video=display.getVideoTracks()[0];
     rawTrack=display.getAudioTracks()[0];
     selectedSurface=video?.getSettings().displaySurface;
+    const handle=video?.getCaptureHandle?.();
+    pickedSynthetic=handle?.handle==='synthetic-speech-source-ab1' && handle.origin===location.origin;
+    if(diagnostic&&!pickedSynthetic) throw Error('Synthetic source identity not verified. Nothing recorded. Choose the Synthetic speech source test tab.');
+    if(diagnostic) video.addEventListener('capturehandlechange',()=>{
+      const current=video.getCaptureHandle?.();
+      if(current?.handle!=='synthetic-speech-source-ab1'||current.origin!==location.origin)
+        void finish('Synthetic test source changed.');
+    });
     describe();
     if(!rawTrack || selectedSurface!=='browser') throw Error('No Chrome tab audio was shared. Choose a tab and enable Share tab audio.');
     display.getTracks().forEach(t=>t.addEventListener('ended',()=>{void finish('Chrome sharing ended.');},{once:true}));
